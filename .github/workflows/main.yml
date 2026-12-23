@@ -35,24 +35,57 @@ jobs:
             "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           fi
 
-      - name: Find Android project folder
+      - name: Find or auto-unzip Android project
         id: find_dir
         run: |
-          if [ -f "settings.gradle.kts" ]; then
-            DIR="."
-          elif [ -f "android-assistant/settings.gradle.kts" ]; then
-            DIR="android-assistant"
-          else
-            FOUND="$(find . -maxdepth 3 -name 'settings.gradle.kts' -print -quit || true)"
-            if [ -z "$FOUND" ]; then
-              echo "::error::Could not find settings.gradle.kts in the repo."
-              ls -la
-              exit 1
-            fi
-            DIR="$(dirname "$FOUND")"
-          fi
-          echo "Detected Android project directory: $DIR"
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os, re, shutil, zipfile
+          from pathlib import Path
+
+          def version_key(p: Path):
+              nums = [int(x) for x in re.findall(r'\d+', p.name)]
+              return (nums, p.stat().st_mtime)
+
+          def find_project_root(base: Path):
+              if (base / "settings.gradle.kts").is_file():
+                  return base
+              if (base / "android-assistant" / "settings.gradle.kts").is_file():
+                  return base / "android-assistant"
+              hits = sorted(base.glob("**/settings.gradle.kts"), key=lambda x: len(x.parts))
+              return hits[0].parent if hits else None
+
+          cwd = Path(".").resolve()
+          zips = sorted(
+              [p for p in cwd.rglob("*.zip") if ".git" not in p.parts],
+              key=version_key,
+          )
+          project_dir = None
+
+          if zips:
+              newest = zips[-1]
+              work = Path("/tmp/jarvis-apk-src")
+              if work.exists():
+                  shutil.rmtree(work)
+              work.mkdir(parents=True, exist_ok=True)
+              print(f"Auto-unzipping {newest.name} -> {work}")
+              with zipfile.ZipFile(newest, "r") as zf:
+                  zf.extractall(work)
+              project_dir = find_project_root(work)
+
+          if project_dir is None:
+              project_dir = find_project_root(cwd)
+
+          if project_dir is None:
+              print("::error::Could not find settings.gradle.kts in the repo or inside any uploaded .zip.")
+              for item in sorted(cwd.iterdir()):
+                  print(" ", item.name)
+              raise SystemExit(1)
+
+          print(f"Detected Android project directory: {project_dir}")
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as f:
+              f.write(f"dir={project_dir}\n")
+          PY
 
       - name: Build release APK
         run: gradle -p "${{ steps.find_dir.outputs.dir }}" assembleRelease --no-daemon --stacktrace
